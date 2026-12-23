@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/domain",
+    "crates/server",
+    "crates/web",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["serde", "v4"] }

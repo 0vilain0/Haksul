@@ -1,0 +1,12 @@
+[package]
+name = "haksul-web"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+haksul-domain = { path = "../domain" }
+leptos = { version = "0.8", features = ["csr"] }
+pulldown-cmark = "0.10"

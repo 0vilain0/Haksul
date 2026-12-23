@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["or_poisoned","pin_project_lite","server_fn_macro_default"]}
