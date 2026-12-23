@@ -1,3 +1,6 @@
+mod database;
+mod config;
+
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -15,14 +18,16 @@ use haksul_domain::{
     Answer, AuthResponse, Citation, CreateAnswerRequest, CreateCitationRequest,
     CreateQuestionRequest, LoginRequest, RegisterRequest, User,
 };
-use rand_core::OsRng;
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
 use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    session_secret: String,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +68,7 @@ where
             })
             .ok_or(ApiError::unauthorized())?;
 
-        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let token_hash = hash_session_token(token, &app_state.session_secret);
         let now = Utc::now();
         let record = sqlx::query_as::<_, (Uuid, String, String)>(
             r#"SELECT u.id, u.email, u.display_name
@@ -135,32 +140,62 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://haksul:haksul@localhost/haksul".to_string());
+    let config = config::ServerConfig::from_env();
     let pool = PgPoolOptions::new()
         .max_connections(10)
-        .connect_lazy(&database_url)
-        .expect("Invalid PostgreSQL database URL");
+        .connect(&config.database_url)
+        .await
+        .expect("Unable to connect to PostgreSQL");
 
-    let app = app(pool);
-    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+    database::migrate(&pool)
+        .await
+        .expect("Unable to run PostgreSQL migrations");
+
+    let app = app(AppState {
+        db: pool,
+        session_secret: config.session_secret,
+    });
+    let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
         .expect("Unable to bind server");
-    tracing::info!("Haksul server listening on {port}");
+    tracing::info!("Haksul server listening on {}", config.bind_addr);
     axum::serve(listener, app).await.expect("Server failed");
 }
 
-pub fn app(db: PgPool) -> Router {
+pub fn app(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
+        .route("/api/fields", get(list_fields).post(create_field))
         .route("/api/questions", get(list_questions).post(create_question))
         .route("/api/questions/:id", get(get_question))
         .route("/api/questions/:id/answers", post(create_answer).get(list_answers))
         .route("/api/answers/:id/citations", post(create_citation).get(list_citations))
         .route("/api/answers/:id/vote", post(vote_answer))
-        .with_state(AppState { db })
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    match sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "database": "ok" })),
+        ),
+        Err(error) => {
+            tracing::error!(%error, "Database health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "unavailable",
+                    "database": "unavailable"
+                })),
+            )
+        }
+    }
 }
 
 fn hash_password(password: &str) -> Result<String, ApiError> {
@@ -185,9 +220,12 @@ fn verify_password(password: &str, hash: &str) -> bool {
 async fn create_session(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
+    session_secret: &str,
 ) -> Result<String, ApiError> {
-    let token = hex::encode(uuid::Uuid::new_v4().as_bytes());
-    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let mut random_token = [0_u8; 32];
+    OsRng.fill_bytes(&mut random_token);
+    let token = hex::encode(random_token);
+    let token_hash = hash_session_token(&token, session_secret);
     sqlx::query(
         "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
     )
@@ -198,6 +236,13 @@ async fn create_session(
     .await
     .map_err(ApiError::database)?;
     Ok(token)
+}
+
+fn hash_session_token(token: &str, session_secret: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(session_secret.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(token.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 async fn register(
@@ -234,7 +279,7 @@ async fn register(
         error => ApiError::database(error),
     })?;
 
-    let token = create_session(&mut tx, user.0).await?;
+    let token = create_session(&mut tx, user.0, &state.session_secret).await?;
     tx.commit().await.map_err(ApiError::database)?;
 
     Ok(Json(AuthResponse {
@@ -265,7 +310,7 @@ async fn login(
     }
 
     let mut tx = state.db.begin().await.map_err(ApiError::database)?;
-    let token = create_session(&mut tx, record.0).await?;
+    let token = create_session(&mut tx, record.0, &state.session_secret).await?;
     tx.commit().await.map_err(ApiError::database)?;
 
     Ok(Json(AuthResponse {
@@ -278,82 +323,85 @@ async fn login(
     }))
 }
 
+#[derive(serde::Deserialize)]
+struct CreateFieldRequest {
+    name: String,
+}
+
+async fn list_fields(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<haksul_domain::Field>>, ApiError> {
+    database::list_fields(&state.db)
+        .await
+        .map(Json)
+        .map_err(ApiError::database)
+}
+
+async fn create_field(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Json(request): Json<CreateFieldRequest>,
+) -> Result<(StatusCode, Json<haksul_domain::Field>), ApiError> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("Field name is required"));
+    }
+    let slug = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| if character.is_ascii_alphanumeric() { character } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        return Err(ApiError::bad_request("Field name is required"));
+    }
+
+    let row = sqlx::query_as::<_, (Uuid, String, String)>(
+        r#"INSERT INTO fields (name, slug)
+           VALUES ($1, $2)
+           RETURNING id, name, slug"#,
+    )
+    .bind(name)
+    .bind(slug)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(database_error)
+            if database_error.is_unique_violation() =>
+        {
+            ApiError::bad_request("A field with this name already exists")
+        }
+        error => ApiError::database(error),
+    })?;
+
+    Ok((StatusCode::CREATED, Json(haksul_domain::Field {
+        id: row.0,
+        name: row.1,
+        slug: row.2,
+    })))
+}
+
 async fn list_questions(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<haksul_domain::Question>>, ApiError> {
-    let rows = sqlx::query_as::<_, (
-        Uuid,
-        Uuid,
-        Option<Uuid>,
-        String,
-        String,
-        i32,
-        i32,
-        i32,
-    )>(
-        r#"SELECT id, author_id, field_id, title, body, answer_count,
-                  citation_count, upvote_count
-           FROM questions
-           ORDER BY created_at DESC"#,
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(ApiError::database)?;
-
-    Ok(Json(
-        rows.into_iter()
-            .map(
-                |(id, author_id, field_id, title, body, answer_count, citation_count, upvote_count)| {
-                    haksul_domain::Question {
-                        id,
-                        author_id,
-                        field_id,
-                        title,
-                        body,
-                        answer_count,
-                        citation_count,
-                        upvote_count,
-                    }
-                },
-            )
-            .collect(),
-    ))
+    database::list_questions(&state.db)
+        .await
+        .map(Json)
+        .map_err(ApiError::database)
 }
 
 async fn get_question(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<haksul_domain::Question>, ApiError> {
-    let row = sqlx::query_as::<_, (
-        Uuid,
-        Uuid,
-        Option<Uuid>,
-        String,
-        String,
-        i32,
-        i32,
-        i32,
-    )>(
-        r#"SELECT id, author_id, field_id, title, body, answer_count,
-                  citation_count, upvote_count
-           FROM questions WHERE id = $1"#,
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(ApiError::database)?
-    .ok_or(ApiError::not_found())?;
-
-    Ok(Json(haksul_domain::Question {
-        id: row.0,
-        author_id: row.1,
-        field_id: row.2,
-        title: row.3,
-        body: row.4,
-        answer_count: row.5,
-        citation_count: row.6,
-        upvote_count: row.7,
-    }))
+    database::get_question(&state.db, id)
+        .await
+        .map_err(ApiError::database)?
+        .map(Json)
+        .ok_or(ApiError::not_found())
 }
 
 async fn create_question(
@@ -404,26 +452,10 @@ async fn list_answers(
     State(state): State<AppState>,
     Path(question_id): Path<Uuid>,
 ) -> Result<Json<Vec<Answer>>, ApiError> {
-    let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, i32)>(
-        r#"SELECT id, question_id, author_id, body, upvote_count
-           FROM answers WHERE question_id = $1
-           ORDER BY created_at ASC"#,
-    )
-    .bind(question_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(ApiError::database)?;
-
-    Ok(Json(rows
-        .into_iter()
-        .map(|(id, question_id, author_id, body, upvote_count)| Answer {
-            id,
-            question_id,
-            author_id,
-            body,
-            upvote_count,
-        })
-        .collect()))
+    database::list_answers(&state.db, question_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::database)
 }
 
 async fn create_answer(
@@ -479,26 +511,10 @@ async fn list_citations(
     State(state): State<AppState>,
     Path(answer_id): Path<Uuid>,
 ) -> Result<Json<Vec<Citation>>, ApiError> {
-    let rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, Option<String>, Option<String>)>(
-        r#"SELECT id, answer_id, title, url, authors, published_at
-           FROM citations WHERE answer_id = $1
-           ORDER BY created_at ASC"#,
-    )
-    .bind(answer_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(ApiError::database)?;
-    Ok(Json(rows
-        .into_iter()
-        .map(|(id, answer_id, title, url, authors, published_at)| Citation {
-            id,
-            answer_id,
-            title,
-            url,
-            authors,
-            published_at,
-        })
-        .collect()))
+    database::list_citations(&state.db, answer_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::database)
 }
 
 async fn create_citation(

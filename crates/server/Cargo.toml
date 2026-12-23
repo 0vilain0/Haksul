@@ -9,17 +9,18 @@ path = "src/main.rs"
 
 [dependencies]
 haksul-domain = { path = "../domain" }
-axum = "0.7"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate"] }
+argon2.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand_core.workspace = true
 serde.workspace = true
-serde_json = "1"
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
-chrono = { version = "0.4", features = ["serde"] }
-argon2 = "0.5"
-rand_core = { version = "0.6", features = ["getrandom"] }
-sha2 = "0.10"
-hex = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
